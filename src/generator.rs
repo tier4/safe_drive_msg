@@ -2052,4 +2052,63 @@ module example_msg {
         g.generate_idl(Path::new("/tmp/safe_drive_msg"), idl_path, "example_msg")
             .unwrap();
     }
+
+    /// Action result messages must be `Clone` to work with `safe_drive`.
+    ///
+    /// So, let's check if the generator correctly handles that case!
+    #[test]
+    fn bind_action_result_correctly() {
+        let mut gen: Generator<'static> = Generator::new(SafeDrive::Path("sample_path"));
+
+        let trait_set_to_should_contain_clone: [(&LazyLock<BTreeSet<StructDerivedTrait>>, bool);
+            2] = [
+            (&DEFAULT_DERIVED_TRAITS_SET, false),
+            (&ACTION_RESULT_DERIVED_TRAITS_SET, true),
+        ];
+
+        fn format_lines(vec: VecDeque<String>) -> String {
+            vec.iter().fold(String::new(), |mut acc, s| {
+                acc.push_str(s);
+                acc.push('\n');
+                acc
+            })
+        }
+
+        for (trait_set, should_contain_clone) in trait_set_to_should_contain_clone {
+            let mut lines: VecDeque<String> = VecDeque::new();
+
+            gen.idl_struct(
+                &mut lines,
+                &StructDef {
+                    id: format!("StructId_clone_{should_contain_clone}"),
+                    members: Vec::new(),
+                    inheritance: None,
+                },
+                trait_set,
+                "LibName",
+            );
+
+            if should_contain_clone {
+                assert_eq!(
+                    r#"
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct StructId_clone_true {
+}
+"#,
+                    format_lines(lines),
+                );
+            } else {
+                assert_eq!(
+                    r#"
+#[repr(C)]
+#[derive(Debug)]
+pub struct StructId_clone_false {
+}
+"#,
+                    format_lines(lines),
+                );
+            }
+        }
+    }
 }
