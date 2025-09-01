@@ -16,6 +16,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use t4_idl_parser::expr::{
     AnyDeclarator, ArrayDeclarator, ConstType, ConstrTypeDcl, Definition, Member, Module,
@@ -39,6 +40,37 @@ enum IDLType {
     Action(String),
     NoType,
 }
+
+/// A trait that will be derived on some parent struct.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Ord, Eq)]
+pub enum StructDerivedTrait {
+    Clone,
+    Debug,
+}
+
+impl StructDerivedTrait {
+    /// Returns this trait's name.
+    ///
+    /// Used to create a type's derives.
+    pub const fn trait_name(&self) -> &'static str {
+        match self {
+            StructDerivedTrait::Clone => "Clone",
+            StructDerivedTrait::Debug => "Debug",
+        }
+    }
+}
+
+/// The default set of derived traits for a struct.
+///
+/// Currently, this set only includes `Debug`.
+pub static DEFAULT_DERIVED_TRAITS_SET: LazyLock<BTreeSet<StructDerivedTrait>> =
+    LazyLock::new(|| BTreeSet::from([StructDerivedTrait::Debug]));
+
+/// The set of traits derived on the bindings for an action's result type.
+///
+/// Includes both `Clone` and `Debug`.
+pub static ACTION_RESULT_DERIVED_TRAITS_SET: LazyLock<BTreeSet<StructDerivedTrait>> =
+    LazyLock::new(|| BTreeSet::from([StructDerivedTrait::Clone, StructDerivedTrait::Debug]));
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -387,7 +419,7 @@ safe_drive = {safe_drive_dep}
         struct_def: &StructDef,
         lib: &str,
     ) {
-        self.idl_struct(lines, struct_def, lib);
+        self.idl_struct(lines, struct_def, &DEFAULT_DERIVED_TRAITS_SET, lib);
         lines.push_back(gen_impl_for_struct(lib, "msg", &struct_def.id));
 
         lines.push_front("use safe_drive::{msg::TypeSupport, rcl::{self, size_t}};".into());
@@ -417,7 +449,7 @@ safe_drive = {safe_drive_dep}
         }
 
         // Generate struct.
-        self.idl_struct(lines, struct_def, lib);
+        self.idl_struct(lines, struct_def, &DEFAULT_DERIVED_TRAITS_SET, lib);
         lines.push_back(gen_impl_for_struct(lib, "srv", &struct_def.id));
 
         IDLType::Srv(type_str.to_string())
@@ -464,7 +496,19 @@ safe_drive = {safe_drive_dep}
         }
 
         // Generate struct.
-        self.idl_struct(lines, struct_def, lib);
+        self.idl_struct(
+            lines,
+            struct_def,
+            // note: actions are special in `safe_drive`. each `action_result`
+            // MUST be `Clone` since:
+            //
+            // - `ActionMsg::ResultContent: TypeSupport + Clone`
+            //
+            // so, to ensure that happens, we pass another set of traits,
+            // including the `Clone` trait.
+            &ACTION_RESULT_DERIVED_TRAITS_SET,
+            lib,
+        );
         lines.push_back(gen_impl_for_struct(lib, "action", &struct_def.id));
 
         match suffix {
@@ -583,9 +627,30 @@ safe_drive = {safe_drive_dep}
         Ok(())
     }
 
-    fn idl_struct(&mut self, lines: &mut VecDeque<String>, struct_def: &StructDef, lib: &str) {
+    fn idl_struct(
+        &mut self,
+        lines: &mut VecDeque<String>,
+        struct_def: &StructDef,
+        derived_traits: &BTreeSet<StructDerivedTrait>,
+        lib: &str,
+    ) {
         lines.push_back("\n#[repr(C)]".to_string());
-        lines.push_back("#[derive(Debug)]".to_string());
+        lines.push_back({
+            let mut s = String::from("#[derive(");
+
+            let max_idx: usize = derived_traits.len() - 1;
+            for (idx, derived_trait) in derived_traits.iter().enumerate() {
+                // map the trait into its name so we can derive it
+                s.push_str(derived_trait.trait_name());
+
+                if idx != max_idx {
+                    s.push_str(", ");
+                }
+            }
+
+            s.push_str(")]");
+            s
+        });
         lines.push_back(format!("pub struct {} {{", struct_def.id));
         for member in struct_def.members.iter() {
             self.idl_member(lines, member, lib);
@@ -1986,5 +2051,64 @@ module example_msg {
         let mut g = Generator::new(SafeDrive::Version("0.2"));
         g.generate_idl(Path::new("/tmp/safe_drive_msg"), idl_path, "example_msg")
             .unwrap();
+    }
+
+    /// Action result messages must be `Clone` to work with `safe_drive`.
+    ///
+    /// So, let's check if the generator correctly handles that case!
+    #[test]
+    fn bind_action_result_correctly() {
+        let mut gen: Generator<'static> = Generator::new(SafeDrive::Path("sample_path"));
+
+        let trait_set_to_should_contain_clone: [(&LazyLock<BTreeSet<StructDerivedTrait>>, bool);
+            2] = [
+            (&DEFAULT_DERIVED_TRAITS_SET, false),
+            (&ACTION_RESULT_DERIVED_TRAITS_SET, true),
+        ];
+
+        fn format_lines(vec: VecDeque<String>) -> String {
+            vec.iter().fold(String::new(), |mut acc, s| {
+                acc.push_str(s);
+                acc.push('\n');
+                acc
+            })
+        }
+
+        for (trait_set, should_contain_clone) in trait_set_to_should_contain_clone {
+            let mut lines: VecDeque<String> = VecDeque::new();
+
+            gen.idl_struct(
+                &mut lines,
+                &StructDef {
+                    id: format!("StructId_clone_{should_contain_clone}"),
+                    members: Vec::new(),
+                    inheritance: None,
+                },
+                trait_set,
+                "LibName",
+            );
+
+            if should_contain_clone {
+                assert_eq!(
+                    r#"
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct StructId_clone_true {
+}
+"#,
+                    format_lines(lines),
+                );
+            } else {
+                assert_eq!(
+                    r#"
+#[repr(C)]
+#[derive(Debug)]
+pub struct StructId_clone_false {
+}
+"#,
+                    format_lines(lines),
+                );
+            }
+        }
     }
 }
